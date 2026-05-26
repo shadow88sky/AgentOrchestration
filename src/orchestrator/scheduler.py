@@ -1,10 +1,18 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
 import asyncio
+from enum import Enum
 import heapq
 import time
-from typing import Any, Dict, Optional
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Union
 from uuid import uuid4
+
+
+class PriorityClass(str, Enum):
+    URGENT = "urgent"
+    NORMAL = "normal"
+    BACKGROUND = "background"
 
 
 class PriorityQueue:
@@ -21,6 +29,23 @@ class PriorityQueue:
             return heapq.heappop(self._queue)[2]
         return None
 
+    def pop_ready(self, blocked_classes: set) -> Optional[Any]:
+        skipped = []
+        selected = None
+        while self._queue:
+            entry = heapq.heappop(self._queue)
+            task = entry[2]
+            if task.get("priority_class") not in blocked_classes:
+                selected = task
+                break
+            skipped.append(entry)
+        for entry in skipped:
+            heapq.heappush(self._queue, entry)
+        return selected
+
+    def priority_classes(self) -> set:
+        return {entry[2].get("priority_class") for entry in self._queue}
+
     def peek(self) -> Optional[Any]:
         if self._queue:
             return self._queue[0][2]
@@ -31,55 +56,154 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(self, fairness_budgets: Optional[Dict[Union[PriorityClass, str], int]] = None):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._in_flight_by_class: Dict[str, int] = defaultdict(int)
+        self._fairness_budgets = self._normalize_budgets(fairness_budgets)
+        self._audit: List[Dict] = []
         self._max_retries = 3
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+        priority_class: Union[PriorityClass, str] = PriorityClass.NORMAL,
+        preserve_id: bool = False,
+    ) -> str:
+        task_id = task.get("id") if preserve_id and task.get("id") else str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
-        task["retries"] = 0
+        task.setdefault("retries", 0)
+        task["priority"] = priority
+        task["priority_class"] = self._priority_class_name(priority_class)
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+        priority_class: Union[PriorityClass, str] = PriorityClass.NORMAL,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["retries"] = 0
+        task["priority"] = priority
+        task["priority_class"] = self._priority_class_name(priority_class)
+        self._scheduled[task_id] = {
+            "task": task,
+            "due_at": time.time() + delay,
+            "queue": queue,
+            "priority": priority,
+            "priority_class": task["priority_class"],
+        }
         return task_id
 
     async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
         now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
+        expired = [tid for tid, item in self._scheduled.items() if item["due_at"] <= now]
         for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+            scheduled = self._scheduled.pop(tid)
+            self.enqueue(
+                scheduled["task"],
+                scheduled["queue"],
+                scheduled["priority"],
+                scheduled["priority_class"],
+                preserve_id=True,
+            )
 
         if queue in self._queues and len(self._queues[queue]) > 0:
-            task = self._queues[queue].pop()
+            blocked_classes = self._blocked_priority_classes(queue)
+            task = self._queues[queue].pop_ready(blocked_classes)
             if task:
                 self._in_flight[task["id"]] = task
+                self._in_flight_by_class[task["priority_class"]] += 1
                 return task
         return None
 
     def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+        task = self._in_flight.pop(task_id, None)
+        if task is None:
+            return False
+        self._release_priority_class(task)
+        return True
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
         task = self._in_flight.pop(task_id, None)
         if task:
+            self._release_priority_class(task)
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+                self.enqueue(
+                    task,
+                    queue,
+                    priority=task.get("priority", 0),
+                    priority_class=task.get("priority_class", PriorityClass.NORMAL),
+                    preserve_id=True,
+                )
                 return True
         return False
+
+    def fairness_stats(self) -> Dict[str, Dict]:
+        return {
+            priority_class.value: {
+                "budget": self._fairness_budgets[priority_class.value],
+                "in_flight": self._in_flight_by_class.get(priority_class.value, 0),
+            }
+            for priority_class in PriorityClass
+        }
+
+    def audit_records(self) -> List[Dict]:
+        return list(self._audit)
+
+    def _blocked_priority_classes(self, queue: str) -> set:
+        queued_classes = self._queues[queue].priority_classes()
+        blocked = set()
+        for priority_class, budget in self._fairness_budgets.items():
+            in_flight = self._in_flight_by_class.get(priority_class, 0)
+            if priority_class in queued_classes and in_flight >= budget:
+                blocked.add(priority_class)
+                self._audit.append(
+                    {
+                        "event": "fairness_budget_deferred",
+                        "queue": queue,
+                        "priority_class": priority_class,
+                        "budget": budget,
+                        "in_flight": in_flight,
+                    }
+                )
+        return blocked
+
+    def _release_priority_class(self, task: Dict) -> None:
+        priority_class = task.get("priority_class", PriorityClass.NORMAL.value)
+        if self._in_flight_by_class.get(priority_class, 0) > 0:
+            self._in_flight_by_class[priority_class] -= 1
+
+    def _normalize_budgets(
+        self,
+        budgets: Optional[Dict[Union[PriorityClass, str], int]],
+    ) -> Dict[str, int]:
+        defaults = {
+            PriorityClass.URGENT.value: 20,
+            PriorityClass.NORMAL.value: 10,
+            PriorityClass.BACKGROUND.value: 5,
+        }
+        for priority_class, budget in (budgets or {}).items():
+            defaults[self._priority_class_name(priority_class)] = max(1, int(budget))
+        return defaults
+
+    def _priority_class_name(self, priority_class: Union[PriorityClass, str]) -> str:
+        if isinstance(priority_class, PriorityClass):
+            return priority_class.value
+        return PriorityClass(priority_class).value
 
 # 2019-04-25T08:37:12 update
 

@@ -1,5 +1,5 @@
 import pytest
-from src.orchestrator.scheduler import TaskScheduler
+from src.orchestrator.scheduler import PriorityClass, TaskScheduler
 
 
 class TestTaskScheduler:
@@ -35,6 +35,69 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_priority_classes_have_independent_fairness_budgets(self):
+        scheduler = TaskScheduler(
+            fairness_budgets={
+                PriorityClass.URGENT: 1,
+                PriorityClass.NORMAL: 1,
+            }
+        )
+        scheduler.enqueue({"type": "urgent-1"}, priority_class=PriorityClass.URGENT)
+        scheduler.enqueue({"type": "urgent-2"}, priority_class=PriorityClass.URGENT)
+        scheduler.enqueue({"type": "normal-1"}, priority_class=PriorityClass.NORMAL)
+
+        import asyncio
+        first = asyncio.run(scheduler.dequeue())
+        second = asyncio.run(scheduler.dequeue())
+        third = asyncio.run(scheduler.dequeue())
+
+        assert first["type"] == "urgent-1"
+        assert second["type"] == "normal-1"
+        assert third is None
+        assert scheduler.audit_records()[-1] == {
+            "event": "fairness_budget_deferred",
+            "queue": "default",
+            "priority_class": "urgent",
+            "budget": 1,
+            "in_flight": 1,
+        }
+
+    def test_completing_urgent_task_releases_only_urgent_budget(self):
+        scheduler = TaskScheduler(
+            fairness_budgets={
+                PriorityClass.URGENT: 1,
+                PriorityClass.NORMAL: 1,
+            }
+        )
+        scheduler.enqueue({"type": "urgent-1"}, priority_class=PriorityClass.URGENT)
+        scheduler.enqueue({"type": "urgent-2"}, priority_class=PriorityClass.URGENT)
+        scheduler.enqueue({"type": "normal-1"}, priority_class=PriorityClass.NORMAL)
+
+        import asyncio
+        urgent = asyncio.run(scheduler.dequeue())
+        normal = asyncio.run(scheduler.dequeue())
+        assert scheduler.complete(urgent["id"])
+        next_urgent = asyncio.run(scheduler.dequeue())
+
+        assert normal["type"] == "normal-1"
+        assert next_urgent["type"] == "urgent-2"
+        stats = scheduler.fairness_stats()
+        assert stats["urgent"]["in_flight"] == 1
+        assert stats["normal"]["in_flight"] == 1
+
+    def test_retry_preserves_task_id_and_priority_class_budget(self):
+        scheduler = TaskScheduler(fairness_budgets={PriorityClass.URGENT: 1})
+        task_id = scheduler.enqueue({"type": "urgent"}, priority_class=PriorityClass.URGENT)
+
+        import asyncio
+        task = asyncio.run(scheduler.dequeue())
+
+        assert scheduler.fail(task["id"])
+        retried = asyncio.run(scheduler.dequeue())
+
+        assert retried["id"] == task_id
+        assert retried["priority_class"] == "urgent"
 
 # 2019-01-09T19:07:03 update
 
