@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release artifacts
+        run: |
+          mkdir -p dist
+          printf "agent-orchestrator release\n" > dist/agent-orchestrator.tar.gz
+          sha256sum dist/agent-orchestrator.tar.gz > dist/checksums.txt
+      - name: Upload unsigned artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-release-artifacts
+          path: dist/*
+
+  sign-artifacts:
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-signing-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-release-artifacts
+          path: dist
+      - name: Sign release artifacts
+        run: |
+          for artifact in dist/*; do
+            test -f "$artifact" || continue
+            printf "signature for %s\n" "$(basename "$artifact")" > "$artifact.sig"
+          done
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-release-artifacts
+          path: dist/*
+
+  release-summary:
+    needs: sign-artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-release-artifacts
+          path: dist
+      - name: Verify complete signing state
+        run: python scripts/verify_release_signatures.py dist
