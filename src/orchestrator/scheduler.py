@@ -33,7 +33,8 @@ class PriorityQueue:
 class TaskScheduler:
     def __init__(self):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
+        self._scheduled_dedupe: Dict[str, str] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
 
@@ -48,19 +49,43 @@ class TaskScheduler:
         self._queues[queue].push(task, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+        dedupe_key: Optional[str] = None,
+    ) -> str:
+        if dedupe_key and dedupe_key in self._scheduled_dedupe:
+            return self._scheduled_dedupe[dedupe_key]
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["scheduled_at"] = time.time()
+        task["scheduled_for"] = time.monotonic() + delay
+        task["queue"] = queue
+        task["priority"] = priority
+        if dedupe_key:
+            task["dedupe_key"] = dedupe_key
+            self._scheduled_dedupe[dedupe_key] = task_id
+        self._scheduled[task_id] = task
         return task_id
 
     async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
+        now = time.monotonic()
+        expired = [
+            tid
+            for tid, task in self._scheduled.items()
+            if task["queue"] == queue and task["scheduled_for"] <= now
+        ]
         for tid in expired:
             task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+            dedupe_key = task.get("dedupe_key")
+            if dedupe_key:
+                self._scheduled_dedupe.pop(dedupe_key, None)
+            if queue not in self._queues:
+                self._queues[queue] = PriorityQueue()
+            self._queues[queue].push(task, task.get("priority", 0))
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()

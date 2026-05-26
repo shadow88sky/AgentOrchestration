@@ -1,4 +1,5 @@
 import pytest
+import time
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +36,29 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_scheduled_task_uses_monotonic_time_under_clock_skew(self, monkeypatch):
+        wall_clock = {"now": 1000.0}
+        monotonic_clock = {"now": 10.0}
+        monkeypatch.setattr(time, "time", lambda: wall_clock["now"])
+        monkeypatch.setattr(time, "monotonic", lambda: monotonic_clock["now"])
+
+        self.scheduler.schedule({"type": "scheduled"}, delay=5)
+        wall_clock["now"] -= 3600
+        monotonic_clock["now"] += 6
+
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue())
+
+        assert task is not None
+        assert task["type"] == "scheduled"
+
+    def test_schedule_deduplicates_retry_after_clock_skew(self):
+        first_id = self.scheduler.schedule({"type": "report"}, delay=60, dedupe_key="nightly")
+        second_id = self.scheduler.schedule({"type": "report"}, delay=60, dedupe_key="nightly")
+
+        assert second_id == first_id
+        assert len(self.scheduler._scheduled) == 1
 
 # 2019-01-09T19:07:03 update
 
