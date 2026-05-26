@@ -33,6 +33,8 @@ class Workflow:
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
+        self.finalized_attempt: Optional[int] = None
+        self.finalized_revision: Optional[int] = None
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
         self.steps.append(step)
@@ -46,6 +48,7 @@ class Workflow:
 class WorkflowManager:
     def __init__(self):
         self._workflows: Dict[str, Workflow] = {}
+        self._audit_records: List[Dict[str, Any]] = []
 
     def create_workflow(self, name: str, description: str = "") -> Workflow:
         workflow = Workflow(name, description)
@@ -60,6 +63,48 @@ class WorkflowManager:
 
     def delete_workflow(self, workflow_id: str) -> bool:
         return self._workflows.pop(workflow_id, None) is not None
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return list(self._audit_records)
+
+    def finalize_workflow(
+        self,
+        workflow_id: str,
+        status: StepStatus,
+        attempt: int = 0,
+        revision: int = 0,
+        reason: str = "",
+    ) -> bool:
+        workflow = self._workflows.get(workflow_id)
+        if not workflow or status not in (StepStatus.COMPLETED, StepStatus.FAILED):
+            return False
+
+        if workflow.finalized_attempt is not None and workflow.finalized_revision is not None:
+            reason_code = "duplicate_terminal_event"
+            if (attempt, revision) < (workflow.finalized_attempt, workflow.finalized_revision):
+                reason_code = "stale_terminal_event"
+            self._audit_records.append({
+                "event": "workflow_finalization_ignored",
+                "workflow_id": workflow_id,
+                "attempt": attempt,
+                "revision": revision,
+                "current_attempt": workflow.finalized_attempt,
+                "current_revision": workflow.finalized_revision,
+                "reason": reason_code,
+            })
+            return False
+
+        workflow.status = status
+        workflow.finalized_attempt = attempt
+        workflow.finalized_revision = revision
+        self._audit_records.append({
+            "event": "workflow_finalized",
+            "workflow_id": workflow_id,
+            "status": status.value,
+            "attempt": attempt,
+            "revision": revision,
+        })
+        return True
 
     def execute_workflow(self, workflow_id: str) -> bool:
         workflow = self._workflows.get(workflow_id)
@@ -76,11 +121,10 @@ class WorkflowManager:
             except Exception as e:
                 step.error = str(e)
                 step.status = StepStatus.FAILED
-                workflow.status = StepStatus.FAILED
+                self.finalize_workflow(workflow_id, StepStatus.FAILED)
                 return False
 
-        workflow.status = StepStatus.COMPLETED
-        return True
+        return self.finalize_workflow(workflow_id, StepStatus.COMPLETED)
 
 # 2019-03-27T19:58:07 update
 
