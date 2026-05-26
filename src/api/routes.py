@@ -1,12 +1,29 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from fastapi import APIRouter, Cookie, Header, HTTPException
+from pydantic import BaseModel
+from typing import Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.common.live_updates_auth import LiveUpdateAuthError, live_update_auth
 
 router = APIRouter()
 registry = AgentRegistry()
+
+
+class LiveUpdateTokenRequest(BaseModel):
+    workspace_id: str
+
+
+def _credential_from_request(
+    authorization: Optional[str],
+    ao_session: Optional[str],
+) -> Optional[str]:
+    if authorization:
+        if not authorization.startswith("Bearer "):
+            return None
+        return authorization.removeprefix("Bearer ").strip() or None
+    return ao_session
 
 
 @router.get("/agents")
@@ -53,6 +70,19 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.post("/live-updates/token")
+async def mint_live_update_token(
+    request: LiveUpdateTokenRequest,
+    authorization: Optional[str] = Header(default=None),
+    ao_session: Optional[str] = Cookie(default=None),
+):
+    credential = _credential_from_request(authorization, ao_session)
+    try:
+        return live_update_auth.mint_websocket_token(credential, request.workspace_id)
+    except LiveUpdateAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.reason)
 
 # 2019-03-18T11:10:18 update
 
