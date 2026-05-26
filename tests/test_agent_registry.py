@@ -34,6 +34,37 @@ class TestAgentRegistry:
         workers = self.registry.list(group="worker")
         assert len(workers) == 1
 
+    def test_resolve_handlers_filters_by_data_locality(self):
+        us_agent = self.registry.register(
+            "us-worker",
+            "worker.processor",
+            config={"data_locality": "us-east"},
+        )
+        eu_agent = self.registry.register(
+            "eu-worker",
+            "worker.processor",
+            config={"data_locality": "eu-west"},
+        )
+        global_agent = self.registry.register(
+            "global-worker",
+            "worker.processor",
+            config={"data_locality": "*"},
+        )
+
+        handlers = self.registry.resolve_handlers(group="worker", data_locality="us-east")
+
+        assert [handler["id"] for handler in handlers] == [us_agent, global_agent]
+        assert eu_agent not in [handler["id"] for handler in handlers]
+        assert self.registry.audit_records() == [
+            {
+                "event": "registry_locality_filtered",
+                "group": "worker",
+                "requested_locality": "us-east",
+                "matched": 2,
+                "rejected": 1,
+            }
+        ]
+
     def test_update_status(self):
         agent_id = self.registry.register("test-agent", "worker.processor")
         assert self.registry.update_status(agent_id, AgentStatus.RUNNING)

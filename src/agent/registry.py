@@ -21,6 +21,7 @@ class AgentRegistry:
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self._audit_records: List[Dict[str, Any]] = []
 
     def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
         agent_id = str(uuid.uuid4())
@@ -53,6 +54,32 @@ class AgentRegistry:
             agent_ids = self._index.get(group, [])
             agents = [a for a in agents if a["id"] in agent_ids]
         return list(agents)
+
+    def resolve_handlers(self, group: str, data_locality: Optional[str] = None) -> List[Dict[str, Any]]:
+        handlers = self.list(status=AgentStatus.PENDING, group=group)
+        if data_locality is None:
+            return handlers
+
+        matched = [
+            handler
+            for handler in handlers
+            if handler.get("config", {}).get("data_locality") in (data_locality, "*")
+        ]
+        rejected = len(handlers) - len(matched)
+        if rejected:
+            self._audit_records.append(
+                {
+                    "event": "registry_locality_filtered",
+                    "group": group,
+                    "requested_locality": data_locality,
+                    "matched": len(matched),
+                    "rejected": rejected,
+                }
+            )
+        return matched
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return list(self._audit_records)
 
     def update_status(self, agent_id: str, status: AgentStatus) -> bool:
         if agent_id not in self._agents:
