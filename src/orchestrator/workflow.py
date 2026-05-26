@@ -46,6 +46,7 @@ class Workflow:
 class WorkflowManager:
     def __init__(self):
         self._workflows: Dict[str, Workflow] = {}
+        self._audit_records: List[Dict[str, str]] = []
 
     def create_workflow(self, name: str, description: str = "") -> Workflow:
         workflow = Workflow(name, description)
@@ -61,6 +62,9 @@ class WorkflowManager:
     def delete_workflow(self, workflow_id: str) -> bool:
         return self._workflows.pop(workflow_id, None) is not None
 
+    def audit_records(self) -> List[Dict[str, str]]:
+        return list(self._audit_records)
+
     def execute_workflow(self, workflow_id: str) -> bool:
         workflow = self._workflows.get(workflow_id)
         if not workflow:
@@ -68,6 +72,17 @@ class WorkflowManager:
 
         workflow.status = StepStatus.RUNNING
         for step in workflow.steps:
+            if self._workflows.get(workflow_id) is not workflow:
+                self._audit_records.append(
+                    {
+                        "event": "workflow_poll_stopped",
+                        "workflow_id": workflow_id,
+                        "step_id": step.id,
+                        "reason": "workflow_deleted",
+                    }
+                )
+                return False
+
             step.status = StepStatus.RUNNING
             try:
                 result = step.handler()
