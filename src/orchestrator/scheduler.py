@@ -3,7 +3,7 @@
 import asyncio
 import heapq
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 
@@ -33,39 +33,46 @@ class PriorityQueue:
 class TaskScheduler:
     def __init__(self):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._audit_records: List[Dict[str, Any]] = []
         self._max_retries = 3
 
     def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
+        task_id = task.get("id") or str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
-        task["retries"] = 0
+        task.setdefault("retries", 0)
+        task["queue"] = queue
+        task["priority"] = priority
+        task["lane"] = "immediate"
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
+        self._audit("enqueued", task_id=task_id, lane="immediate", queue=queue)
         return task_id
 
     def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
+        task_id = task.get("id") or str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["scheduled_for"] = time.time() + max(0, delay)
+        task.setdefault("retries", 0)
+        task["queue"] = queue
+        task["priority"] = priority
+        task["lane"] = "scheduled"
+        self._scheduled[task_id] = task
+        self._audit("scheduled", task_id=task_id, lane="scheduled", queue=queue)
         return task_id
 
     async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
-        for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+        self._promote_due_scheduled(queue)
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
             if task:
                 self._in_flight[task["id"]] = task
+                self._audit("dequeued", task_id=task["id"], lane=task["lane"], queue=queue)
                 return task
         return None
 
@@ -80,6 +87,43 @@ class TaskScheduler:
                 self.enqueue(task, queue, priority=task.get("priority", 0))
                 return True
         return False
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return list(self._audit_records)
+
+    def _promote_due_scheduled(self, queue: str) -> None:
+        now = time.time()
+        due = [
+            task_id for task_id, task in self._scheduled.items()
+            if task["queue"] == queue and task["scheduled_for"] <= now
+        ]
+        for task_id in due:
+            task = self._scheduled.pop(task_id)
+            task["lane"] = "scheduled"
+            self._enqueue_ready(task, queue=task["queue"], priority=task["priority"])
+            self._audit("promoted", task_id=task_id, lane="scheduled", queue=task["queue"])
+
+        deferred = [
+            task_id for task_id, task in self._scheduled.items()
+            if task["queue"] == queue and task["scheduled_for"] > now
+        ]
+        for task_id in deferred:
+            self._audit("deferred", task_id=task_id, lane="scheduled", queue=queue)
+
+    def _enqueue_ready(self, task: Dict, queue: str, priority: int) -> None:
+        if queue not in self._queues:
+            self._queues[queue] = PriorityQueue()
+        self._queues[queue].push(task, priority)
+
+    def _audit(self, decision: str, *, task_id: str, lane: str, queue: str) -> None:
+        self._audit_records.append(
+            {
+                "decision": decision,
+                "task_id": task_id,
+                "lane": lane,
+                "queue": queue,
+            }
+        )
 
 # 2019-04-25T08:37:12 update
 
