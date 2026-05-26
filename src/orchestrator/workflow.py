@@ -33,6 +33,9 @@ class Workflow:
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
+        self.attempt = 0
+        self.revision = 0
+        self.audit_records: List[Dict[str, Any]] = []
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
         self.steps.append(step)
@@ -41,6 +44,101 @@ class Workflow:
 
     def get_step(self, step_id: str) -> Optional[WorkflowStep]:
         return self._step_map.get(step_id)
+
+    def begin_attempt(self) -> int:
+        self.attempt += 1
+        self.revision += 1
+        self.status = StepStatus.RUNNING
+        self._record_audit("workflow_attempt_started", reason="started")
+        return self.attempt
+
+    def apply_child_event(
+        self,
+        step_id: str,
+        status: StepStatus,
+        *,
+        attempt: int,
+        revision: int,
+        result: Any = None,
+        error: Optional[str] = None,
+    ) -> bool:
+        step = self.get_step(step_id)
+        reason = self._child_event_rejection_reason(step, status, attempt, revision)
+        if reason:
+            self._record_audit(
+                "child_transition_rejected",
+                step_id=step_id,
+                requested_status=status,
+                attempt=attempt,
+                revision=revision,
+                reason=reason,
+            )
+            return False
+
+        step.status = status
+        if result is not None:
+            step.result = result
+        if error is not None:
+            step.error = error
+
+        self.revision += 1
+        if status == StepStatus.FAILED:
+            self.status = StepStatus.FAILED
+        elif self.steps and all(child.status == StepStatus.COMPLETED for child in self.steps):
+            self.status = StepStatus.COMPLETED
+        else:
+            self.status = StepStatus.RUNNING
+
+        self._record_audit(
+            "child_transition_applied",
+            step_id=step_id,
+            requested_status=status,
+            attempt=attempt,
+            revision=self.revision,
+            reason="applied",
+        )
+        return True
+
+    def _child_event_rejection_reason(
+        self,
+        step: Optional[WorkflowStep],
+        status: StepStatus,
+        attempt: int,
+        revision: int,
+    ) -> Optional[str]:
+        if step is None:
+            return "unknown_step"
+        if attempt != self.attempt:
+            return "stale_attempt"
+        if revision != self.revision:
+            return "stale_revision"
+        if self.status == StepStatus.FAILED and status != StepStatus.FAILED:
+            return "parent_failed"
+        if self.status == StepStatus.COMPLETED and status != StepStatus.COMPLETED:
+            return "parent_completed"
+        return None
+
+    def _record_audit(
+        self,
+        event: str,
+        *,
+        step_id: Optional[str] = None,
+        requested_status: Optional[StepStatus] = None,
+        attempt: Optional[int] = None,
+        revision: Optional[int] = None,
+        reason: str,
+    ) -> None:
+        record = {
+            "event": event,
+            "step_id": step_id,
+            "requested_status": requested_status.value if requested_status else None,
+            "attempt": self.attempt if attempt is None else attempt,
+            "revision": self.revision if revision is None else revision,
+            "reason": reason,
+        }
+        self.audit_records.append(
+            {key: value for key, value in record.items() if value is not None}
+        )
 
 
 class WorkflowManager:
@@ -66,21 +164,40 @@ class WorkflowManager:
         if not workflow:
             return False
 
-        workflow.status = StepStatus.RUNNING
+        attempt = workflow.begin_attempt()
+        if not workflow.steps:
+            workflow.status = StepStatus.COMPLETED
+            workflow.revision += 1
+            workflow._record_audit("workflow_completed", reason="no_steps")
+            return True
+
         for step in workflow.steps:
-            step.status = StepStatus.RUNNING
+            workflow.apply_child_event(
+                step.id,
+                StepStatus.RUNNING,
+                attempt=attempt,
+                revision=workflow.revision,
+            )
             try:
                 result = step.handler()
-                step.result = result
-                step.status = StepStatus.COMPLETED
+                workflow.apply_child_event(
+                    step.id,
+                    StepStatus.COMPLETED,
+                    attempt=attempt,
+                    revision=workflow.revision,
+                    result=result,
+                )
             except Exception as e:
-                step.error = str(e)
-                step.status = StepStatus.FAILED
-                workflow.status = StepStatus.FAILED
+                workflow.apply_child_event(
+                    step.id,
+                    StepStatus.FAILED,
+                    attempt=attempt,
+                    revision=workflow.revision,
+                    error=str(e),
+                )
                 return False
 
-        workflow.status = StepStatus.COMPLETED
-        return True
+        return workflow.status == StepStatus.COMPLETED
 
 # 2019-03-27T19:58:07 update
 
