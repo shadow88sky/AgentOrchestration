@@ -1,12 +1,22 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from typing import Dict, Optional
+
+from fastapi import APIRouter, Header, HTTPException
 
 from src.agent import AgentRegistry, AgentStatus
+from src.api.organization import OrganizationSwitchService
 
 router = APIRouter()
 registry = AgentRegistry()
+organization_switch_service = OrganizationSwitchService()
+
+
+def _session_id(authorization: str) -> str:
+    scheme, _, token = authorization.partition(" ")
+    if scheme != "Bearer" or not token:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return token
 
 
 @router.get("/agents")
@@ -48,6 +58,36 @@ async def stop_agent(agent_id: str):
     if not registry.update_status(agent_id, AgentStatus.PAUSED):
         raise HTTPException(status_code=404, detail="Agent not found")
     return {"status": "stopped"}
+
+
+@router.post("/organizations/{organization_id}/switch-token")
+async def issue_organization_switch_token(
+    organization_id: str,
+    authorization: str = Header(""),
+):
+    session_id = _session_id(authorization)
+    token = organization_switch_service.issue_switch_token(session_id, organization_id)
+    return {"csrf_token": token, "organization_id": organization_id}
+
+
+@router.post("/organizations/{organization_id}/switch")
+async def switch_organization(
+    organization_id: str,
+    authorization: str = Header(""),
+    csrf_token: Optional[str] = Header(None, alias="x-csrf-token"),
+):
+    if not csrf_token:
+        raise HTTPException(status_code=403, detail="Missing organization CSRF token")
+
+    session_id = _session_id(authorization)
+    switched = organization_switch_service.switch_organization(
+        session_id=session_id,
+        organization_id=organization_id,
+        csrf_token=csrf_token,
+    )
+    if not switched:
+        raise HTTPException(status_code=403, detail="Invalid organization CSRF token")
+    return {"active_organization": organization_id}
 
 
 @router.get("/agents/count")
