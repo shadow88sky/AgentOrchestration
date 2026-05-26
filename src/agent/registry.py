@@ -21,14 +21,16 @@ class AgentRegistry:
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self.audit_records: List[Dict[str, Any]] = []
 
-    def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
+    def register(self, name: str, agent_type: str, config: Optional[Dict] = None, tenant_id: str = "default") -> str:
         agent_id = str(uuid.uuid4())
         timestamp = time.time()
         self._agents[agent_id] = {
             "id": agent_id,
             "name": name,
             "type": agent_type,
+            "tenant_id": tenant_id,
             "status": AgentStatus.PENDING.value,
             "config": config or {},
             "created_at": timestamp,
@@ -42,11 +44,21 @@ class AgentRegistry:
         self._index[group].append(agent_id)
         return agent_id
 
-    def get(self, agent_id: str) -> Optional[Dict[str, Any]]:
-        return self._agents.get(agent_id)
+    def get(self, agent_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        agent = self._agents.get(agent_id)
+        if not agent or not self._tenant_allowed(agent, tenant_id, "get"):
+            return None
+        return agent
 
-    def list(self, status: Optional[AgentStatus] = None, group: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list(
+        self,
+        status: Optional[AgentStatus] = None,
+        group: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         agents = self._agents.values()
+        if tenant_id is not None:
+            agents = [a for a in agents if a["tenant_id"] == tenant_id]
         if status:
             agents = [a for a in agents if a["status"] == status.value]
         if group:
@@ -54,15 +66,19 @@ class AgentRegistry:
             agents = [a for a in agents if a["id"] in agent_ids]
         return list(agents)
 
-    def update_status(self, agent_id: str, status: AgentStatus) -> bool:
+    def update_status(self, agent_id: str, status: AgentStatus, tenant_id: Optional[str] = None) -> bool:
         if agent_id not in self._agents:
+            return False
+        if not self._tenant_allowed(self._agents[agent_id], tenant_id, "update_status"):
             return False
         self._agents[agent_id]["status"] = status.value
         self._agents[agent_id]["updated_at"] = time.time()
         return True
 
-    def delete(self, agent_id: str) -> bool:
+    def delete(self, agent_id: str, tenant_id: Optional[str] = None) -> bool:
         if agent_id not in self._agents:
+            return False
+        if not self._tenant_allowed(self._agents[agent_id], tenant_id, "delete"):
             return False
         agent = self._agents.pop(agent_id)
         group = agent["type"].split(".")[0]
@@ -72,6 +88,20 @@ class AgentRegistry:
 
     def count(self) -> int:
         return len(self._agents)
+
+    def _tenant_allowed(self, agent: Dict[str, Any], tenant_id: Optional[str], action: str) -> bool:
+        if tenant_id is None or agent["tenant_id"] == tenant_id:
+            return True
+        self.audit_records.append(
+            {
+                "event": "registry.tenant_scope_rejected",
+                "action": action,
+                "agent_id": agent["id"],
+                "requested_tenant": tenant_id,
+                "actual_tenant": agent["tenant_id"],
+            }
+        )
+        return False
 
 # 2019-01-29T11:24:49 update
 

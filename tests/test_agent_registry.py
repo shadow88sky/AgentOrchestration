@@ -48,6 +48,47 @@ class TestAgentRegistry:
     def test_delete_nonexistent_agent(self):
         assert not self.registry.delete("nonexistent-id")
 
+    def test_registry_entries_are_scoped_by_tenant(self):
+        tenant_a_id = self.registry.register(
+            "shared-agent",
+            "worker.processor",
+            config={"secret": "tenant-a-token"},
+            tenant_id="tenant-a",
+        )
+        tenant_b_id = self.registry.register(
+            "shared-agent",
+            "worker.processor",
+            config={"secret": "tenant-b-token"},
+            tenant_id="tenant-b",
+        )
+
+        assert self.registry.get(tenant_a_id, tenant_id="tenant-a")["tenant_id"] == "tenant-a"
+        assert self.registry.get(tenant_a_id, tenant_id="tenant-b") is None
+        assert [agent["id"] for agent in self.registry.list(group="worker", tenant_id="tenant-a")] == [tenant_a_id]
+        assert [agent["id"] for agent in self.registry.list(group="worker", tenant_id="tenant-b")] == [tenant_b_id]
+
+        assert not self.registry.update_status(tenant_b_id, AgentStatus.RUNNING, tenant_id="tenant-a")
+        assert self.registry.get(tenant_b_id, tenant_id="tenant-b")["status"] == "pending"
+        assert not self.registry.delete(tenant_b_id, tenant_id="tenant-a")
+        assert self.registry.get(tenant_b_id, tenant_id="tenant-b") is not None
+        assert self.registry.audit_records[-2:] == [
+            {
+                "event": "registry.tenant_scope_rejected",
+                "action": "update_status",
+                "agent_id": tenant_b_id,
+                "requested_tenant": "tenant-a",
+                "actual_tenant": "tenant-b",
+            },
+            {
+                "event": "registry.tenant_scope_rejected",
+                "action": "delete",
+                "agent_id": tenant_b_id,
+                "requested_tenant": "tenant-a",
+                "actual_tenant": "tenant-b",
+            },
+        ]
+        assert "tenant-b-token" not in str(self.registry.audit_records)
+
 # 2019-01-23T10:28:57 update
 
 # 2019-01-28T18:15:57 update
