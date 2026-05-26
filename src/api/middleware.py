@@ -10,6 +10,53 @@ from starlette.responses import Response
 logger = logging.getLogger(__name__)
 
 
+class ProxyForwardedHeaderMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        request.state.forwarded_headers_validated = True
+        try:
+            if self._has_conflicting_forwarded_headers(request):
+                logger.warning("Rejected request with conflicting forwarded headers")
+                return Response(
+                    status_code=400,
+                    content="Conflicting forwarded headers",
+                    headers={"X-Forwarded-Validation": "rejected"},
+                )
+            return await call_next(request)
+        finally:
+            if hasattr(request.state, "forwarded_headers_validated"):
+                delattr(request.state, "forwarded_headers_validated")
+
+    def _has_conflicting_forwarded_headers(self, request: Request) -> bool:
+        forwarded = self._parse_forwarded(request.headers.get("forwarded", ""))
+        if not forwarded:
+            return False
+
+        comparisons = {
+            "for": self._first_header_value(request.headers.get("x-forwarded-for")),
+            "proto": request.headers.get("x-forwarded-proto"),
+            "host": request.headers.get("x-forwarded-host"),
+        }
+        for key, value in comparisons.items():
+            if value and key in forwarded and forwarded[key] != value.strip():
+                return True
+        return False
+
+    def _parse_forwarded(self, header: str) -> dict:
+        first_entry = header.split(",", 1)[0]
+        parsed = {}
+        for part in first_entry.split(";"):
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            parsed[key.strip().lower()] = value.strip().strip('"')
+        return parsed
+
+    def _first_header_value(self, header: str) -> str:
+        if not header:
+            return ""
+        return header.split(",", 1)[0].strip()
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
