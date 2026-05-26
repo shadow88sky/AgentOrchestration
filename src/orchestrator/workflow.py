@@ -1,8 +1,16 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import inspect
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+
+def merge_parameters(defaults: Dict[str, Any], overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    merged = dict(defaults)
+    if overrides:
+        merged.update(overrides)
+    return merged
 
 
 class StepStatus(Enum):
@@ -14,12 +22,20 @@ class StepStatus(Enum):
 
 
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+        parameters: Optional[Dict[str, Any]] = None,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
         self.retries = retries
         self.timeout = timeout
+        self.parameters = parameters or {}
         self.status = StepStatus.PENDING
         self.result: Any = None
         self.error: Optional[str] = None
@@ -33,6 +49,7 @@ class Workflow:
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
+        self.audit_records: List[Dict[str, Any]] = []
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
         self.steps.append(step)
@@ -61,16 +78,44 @@ class WorkflowManager:
     def delete_workflow(self, workflow_id: str) -> bool:
         return self._workflows.pop(workflow_id, None) is not None
 
-    def execute_workflow(self, workflow_id: str) -> bool:
+    def execute_workflow(self, workflow_id: str, parameters: Optional[Dict[str, Dict[str, Any]]] = None) -> bool:
         workflow = self._workflows.get(workflow_id)
         if not workflow:
+            return False
+        if workflow.status is not StepStatus.PENDING:
+            workflow.audit_records.append(
+                {
+                    "event": "workflow.execution.deferred",
+                    "workflow_id": workflow.id,
+                    "status": workflow.status.value,
+                    "parameter_steps": sorted((parameters or {}).keys()),
+                }
+            )
             return False
 
         workflow.status = StepStatus.RUNNING
         for step in workflow.steps:
             step.status = StepStatus.RUNNING
             try:
-                result = step.handler()
+                runtime_parameters = {}
+                if parameters:
+                    runtime_parameters = parameters.get(step.name, parameters.get(step.id, {}))
+                bound_parameters = merge_parameters(step.parameters, runtime_parameters)
+                workflow.audit_records.append(
+                    {
+                        "event": "workflow.parameters.bound",
+                        "workflow_id": workflow.id,
+                        "step_id": step.id,
+                        "step_name": step.name,
+                        "default_keys": sorted(step.parameters.keys()),
+                        "override_keys": sorted(runtime_parameters.keys()),
+                        "bound_keys": sorted(bound_parameters.keys()),
+                    }
+                )
+                if _handler_accepts_parameters(step.handler):
+                    result = step.handler(bound_parameters)
+                else:
+                    result = step.handler()
                 step.result = result
                 step.status = StepStatus.COMPLETED
             except Exception as e:
@@ -81,6 +126,15 @@ class WorkflowManager:
 
         workflow.status = StepStatus.COMPLETED
         return True
+
+
+def _handler_accepts_parameters(handler: Callable) -> bool:
+    signature = inspect.signature(handler)
+    return any(
+        parameter.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        for parameter in signature.parameters.values()
+    )
 
 # 2019-03-27T19:58:07 update
 
