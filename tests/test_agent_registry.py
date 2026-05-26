@@ -1,5 +1,5 @@
 import pytest
-from src.agent.registry import AgentRegistry, AgentStatus
+from src.agent.registry import AgentRegistry, AgentStatus, PluginDependencyError
 
 
 class TestAgentRegistry:
@@ -47,6 +47,62 @@ class TestAgentRegistry:
 
     def test_delete_nonexistent_agent(self):
         assert not self.registry.delete("nonexistent-id")
+
+    def test_plugin_registration_rejects_incompatible_dependency_version(self):
+        self.registry.register_plugin("runtime", "1.4.0")
+
+        with pytest.raises(PluginDependencyError) as error:
+            self.registry.register_plugin(
+                "planner",
+                "2.0.0",
+                dependencies={"runtime": ">=1.5.0"},
+            )
+
+        assert str(error.value) == "incompatible_plugin_dependency"
+        assert self.registry.get_plugin("planner") is None
+        assert self.registry.audit_records()[-1] == {
+            "event": "plugin_dependency_rejected",
+            "plugin": "planner",
+            "dependency": "runtime",
+            "required": ">=1.5.0",
+            "actual": "1.4.0",
+            "reason": "incompatible_version",
+        }
+
+    def test_plugin_dependency_resolution_uses_current_versions_after_update(self):
+        self.registry.register_plugin("runtime", "1.5.0")
+        self.registry.register_plugin("planner", "2.0.0", dependencies={"runtime": ">=1.5.0"})
+
+        first = self.registry.resolve_plugin_dependencies("planner")
+        self.registry.register_plugin("runtime", "1.6.0")
+        second = self.registry.resolve_plugin_dependencies("planner")
+
+        assert first == [
+            {"name": "runtime", "version": "1.5.0"},
+            {"name": "planner", "version": "2.0.0"},
+        ]
+        assert second == [
+            {"name": "runtime", "version": "1.6.0"},
+            {"name": "planner", "version": "2.0.0"},
+        ]
+        assert self.registry.audit_records()[-1] == {
+            "event": "plugin_dependency_cache_invalidated",
+            "plugin": "runtime",
+            "affected": ["planner"],
+        }
+
+    def test_plugin_update_preserves_previous_version_when_dependents_would_break(self):
+        self.registry.register_plugin("runtime", "1.5.0")
+        self.registry.register_plugin("planner", "2.0.0", dependencies={"runtime": ">=1.5.0"})
+
+        with pytest.raises(PluginDependencyError):
+            self.registry.register_plugin("runtime", "1.4.0")
+
+        assert self.registry.get_plugin("runtime")["version"] == "1.5.0"
+        assert self.registry.resolve_plugin_dependencies("planner") == [
+            {"name": "runtime", "version": "1.5.0"},
+            {"name": "planner", "version": "2.0.0"},
+        ]
 
 # 2019-01-23T10:28:57 update
 

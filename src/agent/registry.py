@@ -1,10 +1,9 @@
 """Agent Registry — Manages agent lifecycle and metadata."""
 
-import json
 import time
 import uuid
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class AgentStatus(Enum):
@@ -16,11 +15,18 @@ class AgentStatus(Enum):
     TERMINATED = "terminated"
 
 
+class PluginDependencyError(Exception):
+    """Raised when plugin dependency policy rejects a transition."""
+
+
 class AgentRegistry:
     def __init__(self, storage_backend: str = "memory"):
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self._plugins: Dict[str, Dict[str, Any]] = {}
+        self._resolution_cache: Dict[str, List[Dict[str, str]]] = {}
+        self._audit_records: List[Dict[str, Any]] = []
 
     def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
         agent_id = str(uuid.uuid4())
@@ -72,6 +78,171 @@ class AgentRegistry:
 
     def count(self) -> int:
         return len(self._agents)
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return list(self._audit_records)
+
+    def register_plugin(
+        self,
+        name: str,
+        version: str,
+        dependencies: Optional[Dict[str, str]] = None,
+    ) -> None:
+        previous = self._plugins.get(name)
+        candidate = {
+            "name": name,
+            "version": version,
+            "dependencies": dict(dependencies or {}),
+        }
+        next_plugins = dict(self._plugins)
+        next_plugins[name] = candidate
+
+        try:
+            self._validate_plugin_dependencies(name, candidate, next_plugins)
+            self._validate_dependents(name, next_plugins)
+        except PluginDependencyError:
+            if previous is not None:
+                self._plugins[name] = previous
+            else:
+                self._plugins.pop(name, None)
+            raise
+
+        self._plugins[name] = candidate
+        self._invalidate_plugin_cache(name)
+
+    def get_plugin(self, name: str) -> Optional[Dict[str, Any]]:
+        plugin = self._plugins.get(name)
+        if plugin is None:
+            return None
+        return {
+            "name": plugin["name"],
+            "version": plugin["version"],
+            "dependencies": dict(plugin["dependencies"]),
+        }
+
+    def resolve_plugin_dependencies(self, name: str) -> List[Dict[str, str]]:
+        if name in self._resolution_cache:
+            return [dict(plugin) for plugin in self._resolution_cache[name]]
+
+        resolved: List[Dict[str, str]] = []
+        seen = set()
+
+        def visit(plugin_name: str) -> None:
+            if plugin_name in seen:
+                return
+            plugin = self._plugins.get(plugin_name)
+            if plugin is None:
+                raise PluginDependencyError("missing_plugin_dependency")
+            for dependency, requirement in sorted(plugin["dependencies"].items()):
+                dependency_plugin = self._plugins.get(dependency)
+                if dependency_plugin is None:
+                    self._record_dependency_rejection(plugin_name, dependency, requirement, None, "missing_dependency")
+                    raise PluginDependencyError("missing_plugin_dependency")
+                if not self._version_satisfies(dependency_plugin["version"], requirement):
+                    self._record_dependency_rejection(
+                        plugin_name,
+                        dependency,
+                        requirement,
+                        dependency_plugin["version"],
+                        "incompatible_version",
+                    )
+                    raise PluginDependencyError("incompatible_plugin_dependency")
+                visit(dependency)
+            seen.add(plugin_name)
+            resolved.append({"name": plugin["name"], "version": plugin["version"]})
+
+        visit(name)
+        self._resolution_cache[name] = [dict(plugin) for plugin in resolved]
+        return resolved
+
+    def _validate_plugin_dependencies(
+        self,
+        plugin_name: str,
+        plugin: Dict[str, Any],
+        plugins: Dict[str, Dict[str, Any]],
+    ) -> None:
+        for dependency, requirement in plugin["dependencies"].items():
+            dependency_plugin = plugins.get(dependency)
+            if dependency_plugin is None:
+                self._record_dependency_rejection(plugin_name, dependency, requirement, None, "missing_dependency")
+                raise PluginDependencyError("missing_plugin_dependency")
+            actual = dependency_plugin["version"]
+            if not self._version_satisfies(actual, requirement):
+                self._record_dependency_rejection(plugin_name, dependency, requirement, actual, "incompatible_version")
+                raise PluginDependencyError("incompatible_plugin_dependency")
+
+    def _validate_dependents(self, changed_plugin: str, plugins: Dict[str, Dict[str, Any]]) -> None:
+        for plugin_name, plugin in plugins.items():
+            if changed_plugin not in plugin["dependencies"]:
+                continue
+            requirement = plugin["dependencies"][changed_plugin]
+            actual = plugins[changed_plugin]["version"]
+            if not self._version_satisfies(actual, requirement):
+                self._record_dependency_rejection(
+                    plugin_name,
+                    changed_plugin,
+                    requirement,
+                    actual,
+                    "incompatible_version",
+                )
+                raise PluginDependencyError("incompatible_plugin_dependency")
+
+    def _invalidate_plugin_cache(self, changed_plugin: str) -> None:
+        affected = [
+            plugin_name
+            for plugin_name, cached in self._resolution_cache.items()
+            if any(entry["name"] == changed_plugin for entry in cached)
+        ]
+        for plugin_name in affected:
+            self._resolution_cache.pop(plugin_name, None)
+        if affected:
+            self._audit_records.append({
+                "event": "plugin_dependency_cache_invalidated",
+                "plugin": changed_plugin,
+                "affected": sorted(affected),
+            })
+
+    def _record_dependency_rejection(
+        self,
+        plugin: str,
+        dependency: str,
+        required: str,
+        actual: Optional[str],
+        reason: str,
+    ) -> None:
+        self._audit_records.append({
+            "event": "plugin_dependency_rejected",
+            "plugin": plugin,
+            "dependency": dependency,
+            "required": required,
+            "actual": actual,
+            "reason": reason,
+        })
+
+    def _version_satisfies(self, actual: str, requirement: str) -> bool:
+        operators = (">=", "<=", "==", ">", "<")
+        operator = "=="
+        expected = requirement
+        for candidate in operators:
+            if requirement.startswith(candidate):
+                operator = candidate
+                expected = requirement[len(candidate):]
+                break
+
+        actual_tuple = self._parse_version(actual)
+        expected_tuple = self._parse_version(expected)
+        if operator == ">=":
+            return actual_tuple >= expected_tuple
+        if operator == "<=":
+            return actual_tuple <= expected_tuple
+        if operator == ">":
+            return actual_tuple > expected_tuple
+        if operator == "<":
+            return actual_tuple < expected_tuple
+        return actual_tuple == expected_tuple
+
+    def _parse_version(self, version: str) -> Tuple[int, ...]:
+        return tuple(int(part) for part in version.strip().split("."))
 
 # 2019-01-29T11:24:49 update
 
