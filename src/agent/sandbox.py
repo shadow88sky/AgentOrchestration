@@ -3,15 +3,35 @@
 import os
 import tempfile
 import resource
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 from pathlib import Path
 
 
 class ResourceLimits:
     def __init__(self, cpu_time: int = 60, memory_mb: int = 512, disk_mb: int = 100):
-        self.cpu_time = cpu_time
-        self.memory_mb = memory_mb
-        self.disk_mb = disk_mb
+        self.cpu_time = self._positive_int("sandbox.cpu_time", cpu_time)
+        self.memory_mb = self._positive_int("sandbox.memory_mb", memory_mb)
+        self.disk_mb = self._positive_int("sandbox.disk_mb", disk_mb)
+
+    @classmethod
+    def from_config(cls, config: Any) -> "ResourceLimits":
+        return cls(
+            cpu_time=config.get("sandbox.cpu_time", 60),
+            memory_mb=config.get("sandbox.memory_mb", 512),
+            disk_mb=config.get("sandbox.disk_mb", 100),
+        )
+
+    @staticmethod
+    def _positive_int(key: str, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError(f"{key} must be a positive integer")
+        try:
+            limit = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be a positive integer")
+        if limit <= 0:
+            raise ValueError(f"{key} must be a positive integer")
+        return limit
 
 
 class AgentSandbox:
