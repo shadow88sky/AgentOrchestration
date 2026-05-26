@@ -1,12 +1,22 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from typing import Dict, Optional
+
+from fastapi import APIRouter, Header, HTTPException
 
 from src.agent import AgentRegistry, AgentStatus
+from src.api.run_events import RunEventService
 
 router = APIRouter()
 registry = AgentRegistry()
+run_event_service = RunEventService()
+
+
+def _tenant_id(authorization: str) -> str:
+    scheme, _, token = authorization.partition(" ")
+    if scheme != "Bearer" or not token:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return token
 
 
 @router.get("/agents")
@@ -48,6 +58,28 @@ async def stop_agent(agent_id: str):
     if not registry.update_status(agent_id, AgentStatus.PAUSED):
         raise HTTPException(status_code=404, detail="Agent not found")
     return {"status": "stopped"}
+
+
+@router.get("/runs/{run_id}/events")
+async def list_run_events(
+    run_id: str,
+    offset: int = 0,
+    limit: int = 100,
+    authorization: str = Header(""),
+):
+    tenant_id = _tenant_id(authorization)
+    try:
+        events = run_event_service.list_run_events(
+            run_id=run_id,
+            tenant_id=tenant_id,
+            offset=offset,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OverflowError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    return {"events": events, "offset": offset, "limit": limit}
 
 
 @router.get("/agents/count")
